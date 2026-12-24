@@ -43,10 +43,10 @@ sudo ./mp60 --install-udev-rule
 - **Mark** puts a line with your note into the diagram and the CSV file. The button on
   the meter does the same.
 
-In the diagram, drag to **select** a time span, turn the wheel to **zoom**, and drag with
-the right button to move. This freezes the diagram while the recording goes on. **Back to
-live** follows the recording again. The average is that of the power in watt, not of the
-dBm numbers.
+A dot on the curve shows the value at the mouse pointer. Drag to **select** a time span,
+turn the wheel to **zoom**, and drag with the right button to move. This freezes the
+diagram while the recording goes on. **Back to live** follows the recording again. The
+average is that of the power in watt, not of the dBm numbers.
 
 **Export** saves everything, only the selection, or a picture of the diagram. **Import**
 shows an exported CSV file in the diagram; the recording goes on in the background.

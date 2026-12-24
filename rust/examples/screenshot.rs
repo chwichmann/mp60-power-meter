@@ -59,7 +59,7 @@ impl eframe::App for Shot {
             32 => input.events.push(egui::Event::PointerMoved(pos(400.0))),
             34 => input.events.push(egui::Event::PointerMoved(pos(480.0))),
             36 => input.events.push(button(480.0, false)),
-            38 => input.events.push(egui::Event::PointerGone),
+            38 => input.events.push(egui::Event::PointerMoved(pos(395.0))),
             _ => {}
         }
     }

@@ -109,6 +109,27 @@ fn dragging_freezes_and_selects() {
 }
 
 #[test]
+fn cursor_follows_the_pointer() {
+    let mut w = with_recording();
+    assert_eq!(w.app.diagram.cursor, None);
+    let mut last = 0.0;
+    for x in [200.0, 400.0, 600.0, 890.0] {
+        w.frame(vec![Input::PointerMoved(pos2(x, 400.0))]);
+        w.frame(vec![]);
+        let t = w.app.diagram.cursor.unwrap();
+        assert!(t > last && t.fract() == 0.0, "{t} is the time of a sample");
+        last = t;
+    }
+    w.app.unit = Unit::Relative; // no reference, so there is no curve
+    w.frame(vec![]);
+    assert_eq!(w.app.diagram.cursor, None);
+    w.app.unit = Unit::Dbm;
+    w.frame(vec![Input::PointerMoved(pos2(400.0, 20.0))]);
+    w.frame(vec![]);
+    assert_eq!(w.app.diagram.cursor, None);
+}
+
+#[test]
 fn wheel_zooms_and_right_button_moves() {
     let mut w = with_recording();
     w.frame(vec![Input::PointerMoved(pos2(500.0, 400.0))]);

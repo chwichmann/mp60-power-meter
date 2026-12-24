@@ -43,6 +43,8 @@ pub struct Diagram {
     pub view: Option<(f64, f64)>,
     pub selection: Option<(f64, f64)>,
     drag_start: Option<f64>,
+    /// Time of the value under the pointer.
+    pub cursor: Option<f64>,
     stats: Option<CachedStats>,
     /// Where the diagram and its statistics are, for saving a picture.
     area: Option<Rect>,
@@ -298,22 +300,24 @@ impl App {
             let share = (x - response.rect.left()) / response.rect.width().max(1.0);
             from + f64::from(share) * (to - from)
         };
-        let hover = response.hover_pos().map(|p| time_at(p.x)).filter(|t| *t <= end);
-        if let Some(s) = hover.and_then(|t| recording.nearest(t))
-            && !response.dragged()
-        {
-            let level = self
-                .unit
-                .offset(references, s.reading.wavelength)
-                .map_or("no reference".into(), |o| self.unit.format(s.reading.dbm - o));
+        let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
+        let cursor = pointer
+            .and_then(|p| recording.nearest(time_at(p.x)))
+            .filter(|s| (from..=to).contains(&s.t))
+            .and_then(|s| Some((*s, convert(s.reading.dbm, s.reading.wavelength)?)));
+        if let Some((s, value)) = cursor {
+            let level = self.unit.offset(references, s.reading.wavelength);
+            let level = level.map(|o| self.unit.format(s.reading.dbm - o)).unwrap_or_default();
             let text = format!(
-                "{}\n{level} at {} nm\n{} after start",
-                s.clock.format("%Y-%m-%d %H:%M:%S%.3f"),
+                "{level}\n{} nm\n{}\n{} after start",
                 s.reading.wavelength,
+                s.clock.format("%Y-%m-%d %H:%M:%S"),
                 format_time(s.t),
             );
-            response.clone().on_hover_text_at_pointer(text);
+            let point = egui_plot::PlotPoint::new(s.t, value);
+            draw_cursor(ui, response.rect, plot.transform.position_from_point(&point), color, text);
         }
+        self.diagram.cursor = cursor.map(|(s, _)| s.t);
 
         // Left button selects, right button moves, wheel zooms. All of them freeze the view.
         if end <= 0.0 {
@@ -499,6 +503,23 @@ impl App {
             Err(_) => Outcome::Failed("no picture from the window".into()),
         });
     }
+}
+
+/// A dot on the curve, and a box with its values that stays inside the diagram.
+fn draw_cursor(ui: &egui::Ui, area: Rect, dot: egui::Pos2, color: Color32, text: String) {
+    let visuals = ui.visuals();
+    let painter = ui.painter_at(area);
+    painter.circle(dot, 5.0, color, egui::Stroke::new(2.0, visuals.strong_text_color()));
+    let font = egui::FontId::proportional(13.0);
+    let text = painter.layout_no_wrap(text, font, visuals.strong_text_color());
+    let size = text.size() + Vec2::splat(12.0);
+    let gap = 12.0;
+    let left =
+        if dot.x + gap + size.x <= area.right() { dot.x + gap } else { dot.x - gap - size.x };
+    let top = if dot.y - gap - size.y >= area.top() { dot.y - gap - size.y } else { dot.y + gap };
+    let frame = Rect::from_min_size(egui::pos2(left, top), size);
+    painter.rect(frame, 4.0, visuals.window_fill, visuals.window_stroke, egui::StrokeKind::Inside);
+    painter.galley(frame.min + Vec2::splat(6.0), text, visuals.strong_text_color());
 }
 
 /// Write the part of the image inside `area`, given in pixels.
