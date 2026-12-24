@@ -1,28 +1,43 @@
-//! The window.
+//! The window: its state, and everything both pages share.
 
-use std::ops::RangeInclusive;
+mod diagram;
+mod loss_page;
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use chrono::Local;
-use eframe::egui::{self, Align, Color32, ComboBox, Layout, RichText, Vec2, ViewportCommand};
-use egui_plot::{GridInput, GridMark, Line, Plot, PlotBounds, VLine};
+use chrono::{Local, NaiveDateTime};
+use eframe::egui::{self, Align, ComboBox, Layout, RichText, Vec2, ViewportCommand};
 
+use crate::autosave::{Autosave, Entry};
+use crate::loss::Protocol;
 use crate::meter::{self, Event};
 use crate::protocol::{Range, Reading, dbm_to_mw, watt_unit};
-use crate::recording::{Recording, References, Sample};
+use crate::recording::{Averager, Recording, References, Sample};
+use diagram::Diagram;
 
-const DEFAULT_SIZE: Vec2 = Vec2::new(860.0, 600.0);
-/// Ask before discarding more than this many seconds that were not exported.
+const DEFAULT_SIZE: Vec2 = Vec2::new(900.0, 680.0);
+/// Without autosave, ask before discarding more than this many seconds.
 const ASK_AFTER: f64 = 60.0;
-const WINDOWS: [(&str, f64); 4] = [
-    ("Everything", f64::INFINITY),
-    ("Last minute", 60.0),
-    ("Last 10 minutes", 600.0),
-    ("Last hour", 3600.0),
+const INTERVALS: [(&str, Duration); 4] = [
+    ("Record every value", Duration::ZERO),
+    ("Record 1 s averages", Duration::from_secs(1)),
+    ("Record 10 s averages", Duration::from_secs(10)),
+    ("Record 1 min averages", Duration::from_secs(60)),
 ];
+/// The alarm ends when the power is this many dB above the limit again.
+const ALARM_HYSTERESIS: f64 = 0.5;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Meter,
+    Loss,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Unit {
@@ -39,6 +54,27 @@ impl Unit {
             Unit::Relative => "dB (relative)",
         }
     }
+
+    /// Show a level: dBm, or dB above the reference for `Relative`.
+    fn format(self, level: f64) -> String {
+        match self {
+            Unit::Dbm => format!("{level:.2} dBm"),
+            Unit::Watt => {
+                let mw = dbm_to_mw(level);
+                let (unit, factor) = watt_unit(mw);
+                format!("{:.3} {unit}", mw * factor)
+            }
+            Unit::Relative => format!("{level:+.2} dB"),
+        }
+    }
+
+    /// What to subtract from dBm to get the level, or `None` without a reference.
+    fn offset(self, references: &References, wavelength: u16) -> Option<f64> {
+        match self {
+            Unit::Dbm | Unit::Watt => Some(0.0),
+            Unit::Relative => references.get(&wavelength).copied(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -47,31 +83,57 @@ enum Discard {
     Close,
 }
 
-struct Export {
-    result: Receiver<Option<Result<PathBuf, String>>>,
-    generation: usize,
-    until: f64,
+/// Result of something done on another thread, because file dialogs block.
+enum Outcome {
+    Saved(PathBuf),
+    /// The whole recording was saved: number of resets before it, and its duration.
+    SavedAll(PathBuf, usize, f64),
+    OpenedRecording(String, Recording, References),
+    OpenedProtocol(Protocol),
+    Failed(String),
+    Cancelled,
 }
 
 pub struct App {
     events: Receiver<Event>,
     select_wavelength: Sender<u16>,
     wavelengths: Vec<u16>,
-    pub reading: Option<Reading>,
+    reading: Option<Reading>,
     status: String,
+    meter: String,
+
+    pub page: Page,
     pub unit: Unit,
     pub references: References,
-    pub recording: Recording,
+    nulled_at: BTreeMap<u16, NaiveDateTime>,
+    pub max_hold: bool,
+    held: Option<Reading>,
+    pub alarm: bool,
+    alarm_limit: f64,
+    alarm_active: bool,
+
+    recording: Recording,
     start: Instant,
     gap: bool,
-    window: usize,
-    note: String,
-    decimal_comma: bool,
-    export: Option<Export>,
-    message: String,
+    interval: usize,
+    averager: Averager,
+    autosave: Option<Autosave>,
+    autosave_folder: Option<PathBuf>,
     /// Counts resets, so a late export does not mark a new recording as saved.
     generation: usize,
     exported_until: f64,
+
+    diagram: Diagram,
+    note: String,
+
+    pub protocol: Protocol,
+    protocol_file: Option<PathBuf>,
+    pub port: String,
+    port_step: i64,
+
+    decimal_comma: bool,
+    task: Option<Receiver<Outcome>>,
+    message: String,
     ask: Option<Discard>,
     closing: bool,
 }
@@ -86,194 +148,265 @@ pub fn native_options() -> eframe::NativeOptions {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        let (events, select_wavelength) = meter::spawn(move || ctx.request_repaint());
-        Self::with_channels(cc, events, select_wavelength)
+    pub fn new(ctx: &egui::Context) -> Self {
+        let repaint = ctx.clone();
+        let (events, select_wavelength) = meter::spawn(move || repaint.request_repaint());
+        Self::with(ctx, events, select_wavelength, crate::autosave::folder())
     }
 
-    pub fn with_channels(
-        cc: &eframe::CreationContext<'_>,
+    /// Without a real meter, and without autosave if there is no folder.
+    pub fn with(
+        ctx: &egui::Context,
         events: Receiver<Event>,
         select_wavelength: Sender<u16>,
+        autosave_folder: Option<PathBuf>,
     ) -> Self {
         // The window size decides the scale, see `scale_to_window`.
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         Self {
             events,
             select_wavelength,
             wavelengths: Vec::new(),
             reading: None,
             status: "Connecting…".into(),
+            meter: String::new(),
+            page: Page::Meter,
             unit: Unit::Dbm,
             references: References::new(),
+            nulled_at: BTreeMap::new(),
+            max_hold: false,
+            held: None,
+            alarm: false,
+            alarm_limit: -20.0,
+            alarm_active: false,
             recording: Recording::default(),
             start: Instant::now(),
             gap: false,
-            window: 0,
-            note: String::new(),
-            decimal_comma: false,
-            export: None,
-            message: String::new(),
+            interval: 0,
+            averager: Averager::default(),
+            autosave: autosave_folder.clone().map(Autosave::start),
+            autosave_folder,
             generation: 0,
             exported_until: 0.0,
+            diagram: Diagram::default(),
+            note: String::new(),
+            protocol: Protocol::default(),
+            protocol_file: None,
+            port: "1".into(),
+            port_step: 1,
+            decimal_comma: false,
+            task: None,
+            message: String::new(),
             ask: None,
             closing: false,
         }
     }
 
-    fn receive(&mut self) {
+    /// Handle everything that happened since the last frame.
+    pub fn update(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Connected {
-                    description,
-                    wavelengths,
-                } => {
+                Event::Connected { description, wavelengths } => {
+                    self.meter.clone_from(&description);
                     self.status = description;
                     self.wavelengths = wavelengths;
                 }
                 Event::Disconnected(error) => {
+                    self.finish_average();
                     self.status = error;
                     self.reading = None;
                     self.gap = !self.recording.samples.is_empty();
                 }
                 Event::Reading { reading, at, clock } => {
                     self.reading = Some(reading);
-                    if self.recording.samples.is_empty() {
-                        self.start = at;
+                    self.hold(reading);
+                    let interval = INTERVALS[self.interval].1;
+                    if let Some(sample) = self.averager.push(reading, at, clock, interval) {
+                        self.record(sample);
                     }
-                    let t = at.saturating_duration_since(self.start).as_secs_f64();
-                    let after_gap = std::mem::take(&mut self.gap);
-                    self.recording.samples.push(Sample {
-                        t,
-                        clock,
-                        reading,
-                        after_gap,
-                    });
+                    self.check_alarm(ctx, &reading);
                 }
+                Event::Button if self.page == Page::Loss => self.save_measurement(),
                 Event::Button => self.mark(),
             }
         }
-        if let Some(export) = &self.export {
-            match export.result.try_recv() {
-                Ok(result) => {
-                    match result {
-                        Some(Ok(path)) => {
-                            self.message = format!("Saved {}", path.display());
-                            if export.generation == self.generation {
-                                self.exported_until = export.until;
-                            }
-                        }
-                        Some(Err(e)) => self.message = format!("Export failed: {e}"),
-                        None => self.message.clear(),
-                    }
-                    self.export = None;
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.message = "Export failed.".into();
-                    self.export = None;
-                }
-            }
+        if let Some(autosave) = &self.autosave
+            && let Ok(error) = autosave.errors.try_recv()
+        {
+            self.message = format!("Autosave does not work: {error}");
+            self.autosave = None;
+        }
+        self.finish_task();
+    }
+
+    fn hold(&mut self, reading: Reading) {
+        let keep =
+            self.held.is_some_and(|h| h.wavelength == reading.wavelength && h.dbm >= reading.dbm);
+        if !keep {
+            self.held = Some(reading);
         }
     }
 
+    fn record(&mut self, (reading, at, clock): (Reading, Instant, NaiveDateTime)) {
+        if self.recording.samples.is_empty() {
+            self.start = at;
+        }
+        let t = at.saturating_duration_since(self.start).as_secs_f64();
+        let sample = Sample { t, clock, reading, after_gap: std::mem::take(&mut self.gap) };
+        self.recording.samples.push(sample);
+        self.autosave(Entry::Sample(sample));
+    }
+
+    fn finish_average(&mut self) {
+        if let Some(sample) = self.averager.take() {
+            self.record(sample);
+        }
+    }
+
+    fn autosave(&self, entry: Entry) {
+        if let Some(autosave) = &self.autosave {
+            autosave.send(entry);
+        }
+    }
+
+    fn add_mark(&mut self, note: &str) {
+        self.recording.mark(note);
+        self.autosave(Entry::Mark(note.to_owned()));
+    }
+
     fn mark(&mut self) {
-        self.recording.mark(self.note.trim());
+        let note = self.note.trim().to_owned();
+        self.add_mark(&note);
+    }
+
+    fn check_alarm(&mut self, ctx: &egui::Context, reading: &Reading) {
+        if !self.alarm {
+            self.alarm_active = false;
+        } else if !self.alarm_active && reading.dbm < self.alarm_limit {
+            self.alarm_active = true;
+            self.add_mark("alarm");
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Critical,
+            ));
+        } else if self.alarm_active && reading.dbm >= self.alarm_limit + ALARM_HYSTERESIS {
+            self.alarm_active = false;
+            self.add_mark("alarm end");
+        }
+    }
+
+    /// Use the current power as 0 dB for its wavelength.
+    fn set_reference(&mut self) {
+        if let Some(r) = self.reading {
+            self.references.insert(r.wavelength, r.dbm);
+            self.nulled_at.insert(r.wavelength, Local::now().naive_local());
+            self.autosave(Entry::Reference(r.wavelength, r.dbm));
+        }
     }
 
     fn reset(&mut self) {
         self.recording = Recording::default();
+        self.averager = Averager::default();
+        self.autosave(Entry::Reset);
+        self.diagram.live();
+        self.held = None;
         self.generation += 1;
         self.exported_until = 0.0;
         self.gap = false;
         self.message.clear();
     }
 
-    fn start_export(&mut self, ctx: &egui::Context) {
-        let (tx, result) = channel();
-        let recording = self.recording.clone();
-        let references = self.references.clone();
-        let decimal_comma = self.decimal_comma;
+    fn unsaved(&self) -> bool {
+        self.autosave.is_none() && self.recording.duration() - self.exported_until > ASK_AFTER
+    }
+
+    fn start_task(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Outcome + Send + 'static) {
+        let (tx, rx) = channel();
         let ctx = ctx.clone();
-        self.export = Some(Export {
-            result,
-            generation: self.generation,
-            until: recording.duration(),
-        });
-        self.message = "Exporting…".into();
+        self.task = Some(rx);
+        self.message = "Working…".into();
         thread::spawn(move || {
-            let path = rfd::FileDialog::new()
-                .add_filter("CSV", &["csv"])
-                .set_file_name(format!(
-                    "mp60_{}.csv",
-                    Local::now().format("%Y-%m-%d_%H%M%S")
-                ))
-                .save_file();
-            let outcome = path.map(|path| {
-                std::fs::File::create(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|file| {
-                        let out = std::io::BufWriter::new(file);
-                        recording
-                            .write_csv(out, &references, decimal_comma)
-                            .map_err(|e| e.to_string())
-                    })
-                    .map(|()| path)
-            });
-            let _ = tx.send(outcome);
+            let _ = tx.send(work());
             ctx.request_repaint();
         });
     }
 
-    fn unsaved(&self) -> bool {
-        self.recording.duration() - self.exported_until > ASK_AFTER
-    }
-
-    /// Value in the selected unit, or `None` without a reference.
-    fn convert(&self, dbm: f64, wavelength: u16, watt_factor: f64) -> Option<f64> {
-        match self.unit {
-            Unit::Dbm => Some(dbm),
-            Unit::Watt => Some(dbm_to_mw(dbm) * watt_factor),
-            Unit::Relative => self.references.get(&wavelength).map(|r| dbm - r),
-        }
-    }
-
-    fn format(&self, r: &Reading) -> String {
-        let (watt, factor) = watt_unit(dbm_to_mw(r.dbm));
-        match (self.convert(r.dbm, r.wavelength, factor), self.unit) {
-            (None, _) => "no reference".into(),
-            (Some(v), Unit::Dbm) => format!("{v:.2} dBm"),
-            (Some(v), Unit::Watt) => format!("{v:.3} {watt}"),
-            (Some(v), Unit::Relative) => format!("{v:+.2} dB"),
+    fn finish_task(&mut self) {
+        let Some(task) = &self.task else { return };
+        let outcome = match task.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Outcome::Failed("unexpected error".into()),
+        };
+        self.task = None;
+        self.message.clear();
+        match outcome {
+            Outcome::Saved(path) => self.message = format!("Saved {}", path.display()),
+            Outcome::SavedAll(path, generation, until) => {
+                self.message = format!("Saved {}", path.display());
+                if generation == self.generation {
+                    self.exported_until = until;
+                }
+            }
+            Outcome::OpenedRecording(name, recording, references) => {
+                self.page = Page::Meter;
+                self.diagram.open(name, recording, references);
+            }
+            Outcome::OpenedProtocol(protocol) => {
+                if let Some(last) = protocol.measurements.last() {
+                    self.port = crate::loss::next_port(&last.port, self.port_step);
+                }
+                self.protocol = protocol;
+                self.protocol_file = None;
+            }
+            Outcome::Failed(error) => self.message = format!("Failed: {error}"),
+            Outcome::Cancelled => {}
         }
     }
 
     fn show_reading(&self, ui: &mut egui::Ui) {
-        let (value, detail, color) = match &self.reading {
-            None => (
-                "--.--".into(),
-                String::new(),
-                ui.visuals().weak_text_color(),
-            ),
+        let visuals = ui.visuals();
+        let loss = self.page == Page::Loss;
+        let shown = if self.max_hold && !loss { self.held } else { self.reading };
+        let (value, detail, color) = match shown {
+            None => ("--.--".to_owned(), String::new(), visuals.weak_text_color()),
             Some(r) => {
+                let reference = self.references.get(&r.wavelength);
+                let level = |r: &Reading| {
+                    self.unit
+                        .offset(&self.references, r.wavelength)
+                        .map_or("no reference".into(), |o| self.unit.format(r.dbm - o))
+                };
+                let value = match reference {
+                    _ if !loss => level(&r),
+                    Some(reference) => format!("{:.2} dB", reference - r.dbm),
+                    None => "not nulled".into(),
+                };
                 let mut parts = vec![format!("{} nm", r.wavelength)];
-                if let Some(reference) = self.references.get(&r.wavelength) {
-                    parts.push(format!("reference {reference:.2} dBm"));
+                if loss {
+                    parts.push(format!("power {:.2} dBm", r.dbm));
+                } else if self.max_hold {
+                    let now = self.reading.as_ref().map_or("–".into(), level);
+                    parts.push(format!("MAXIMUM, now {now}"));
+                }
+                if let Some(reference) = reference {
+                    let time = self.nulled_at.get(&r.wavelength).map(|t| t.format(" from %H:%M"));
+                    let time = time.map(|t| t.to_string()).unwrap_or_default();
+                    parts.push(format!("reference {reference:.2} dBm{time}"));
                 }
                 if r.tone_hz > 0 {
                     parts.push(format!("tone {} Hz", r.tone_hz));
                 }
-                let mut color = ui.visuals().strong_text_color();
                 match r.range {
                     Range::Ok => {}
                     Range::Low => parts.push("below range".into()),
-                    Range::High => {
-                        parts.push("ABOVE RANGE".into());
-                        color = ui.visuals().error_fg_color;
-                    }
+                    Range::High => parts.push("ABOVE RANGE".into()),
                 }
-                (self.format(r), parts.join("   ·   "), color)
+                if self.alarm_active {
+                    parts.push(format!("ALARM below {:.1} dBm", self.alarm_limit));
+                }
+                let bad = self.alarm_active || r.range == Range::High;
+                let color = if bad { visuals.error_fg_color } else { visuals.strong_text_color() };
+                (value, parts.join("   ·   "), color)
             }
         };
         ui.vertical_centered(|ui| {
@@ -282,217 +415,39 @@ impl App {
         });
     }
 
-    fn show_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let current = self.reading.map(|r| r.wavelength);
-            let mut choice = current;
-            ui.add_enabled_ui(current.is_some(), |ui| {
-                ComboBox::from_id_salt("wavelength")
-                    .width(90.0)
-                    .height(400.0)
-                    .selected_text(current.map_or("–".into(), |w| format!("{w} nm")))
-                    .show_ui(ui, |ui| {
-                        for &w in &self.wavelengths {
-                            ui.selectable_value(&mut choice, Some(w), format!("{w} nm"));
-                        }
-                    });
-            });
-            if let Some(w) = choice
-                && choice != current
-            {
-                let _ = self.select_wavelength.send(w);
-            }
-            for unit in [Unit::Dbm, Unit::Watt, Unit::Relative] {
-                ui.selectable_value(&mut self.unit, unit, unit.label());
-            }
-            let set = ui.add_enabled(self.reading.is_some(), egui::Button::new("Set reference"));
-            if let Some(r) = self.reading
-                && set
-                    .on_hover_text("Use the current power as 0 dB for this wavelength")
-                    .clicked()
-            {
-                self.references.insert(r.wavelength, r.dbm);
-                self.unit = Unit::Relative;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let hint = "Mark this moment in the diagram and the CSV file. \
-                            The button on the meter does the same.";
-                if ui.button("Mark").on_hover_text(hint).clicked() {
-                    self.mark();
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.note)
-                        .hint_text("Note for marks")
-                        .desired_width(ui.available_width()),
-                );
-            });
-        });
-    }
-
-    fn show_plot(&self, ui: &mut egui::Ui) {
-        let end = self.recording.duration();
-        let from = (end - WINDOWS[self.window].1).max(0.0);
-        let segments = self.recording.segments(from, ui.available_width() as usize);
-
-        let peak = segments
-            .iter()
-            .flat_map(|s| &s.points)
-            .map(|p| p.1)
-            .fold(f64::MIN, f64::max);
-        let (watt, factor) = watt_unit(dbm_to_mw(peak));
-        let (mut low, mut high) = (f64::MAX, f64::MIN);
-        let color = if ui.visuals().dark_mode {
-            Color32::from_rgb(90, 175, 255)
-        } else {
-            Color32::from_rgb(0, 95, 185)
-        };
-        let mut lines = Vec::new();
-        let mut dots = Vec::new();
-        for segment in &segments {
-            let points: Vec<[f64; 2]> = segment
-                .points
-                .iter()
-                .filter_map(|&(t, dbm)| Some([t, self.convert(dbm, segment.wavelength, factor)?]))
-                .collect();
-            for p in &points {
-                low = low.min(p[1]);
-                high = high.max(p[1]);
-            }
-            if points.len() == 1 {
-                dots.push(points[0]);
-            } else {
-                lines.push(Line::new("", points).color(color).width(1.8));
-            }
-        }
-        if low > high {
-            (low, high) = (-1.0, 1.0);
-        }
-        let smallest = if self.unit == Unit::Watt {
-            high.abs() * 0.05
-        } else {
-            1.0
-        };
-        let pad = ((high - low) * 0.08)
-            .max((smallest - (high - low)) / 2.0)
-            .max(1e-9);
-        let bounds =
-            PlotBounds::from_min_max([from, low - pad], [end.max(from + 10.0), high + pad]);
-
-        let unit = match self.unit {
-            Unit::Dbm => "dBm",
-            Unit::Watt => watt,
-            Unit::Relative => "dB",
-        };
-        let weak = ui.visuals().weak_text_color();
-        let samples = &self.recording.samples;
-        let changes: Vec<(f64, u16)> = segments
-            .windows(2)
-            .filter(|w| w[0].wavelength != w[1].wavelength)
-            .map(|w| (w[1].points[0].0, w[1].wavelength))
-            .collect();
-        let marks: Vec<(f64, &str)> = self
-            .recording
-            .marks
-            .iter()
-            .map(|(i, note)| (samples[*i].t, note.as_str()))
-            .filter(|(t, _)| *t >= from)
-            .collect();
-        let top = high + pad;
-        let mark_color = ui.visuals().warn_fg_color;
-
-        let response = Plot::new("power")
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .allow_boxed_zoom(false)
-            .allow_double_click_reset(false)
-            .show_crosshair(false)
-            .set_margin_fraction(Vec2::ZERO)
-            .label_formatter(|_| None)
-            .x_grid_spacer(time_grid)
-            .x_axis_formatter(|m: GridMark, _: &RangeInclusive<f64>| format_time(m.value))
-            .y_axis_label(unit)
-            .show(ui, move |plot| {
-                plot.set_plot_bounds(bounds);
-                let label = |plot: &mut egui_plot::PlotUi<'_>, t: f64, text: String, color| {
-                    plot.vline(VLine::new("", t).color(color).width(1.0));
-                    plot.text(
-                        egui_plot::Text::new(
-                            "",
-                            egui_plot::PlotPoint::new(t, top),
-                            RichText::new(format!(" {text}")).size(12.0),
-                        )
-                        .anchor(egui::Align2::LEFT_TOP)
-                        .color(color),
-                    );
-                };
-                for (t, wavelength) in changes {
-                    label(plot, t, format!("{wavelength} nm"), weak);
-                }
-                for (t, note) in marks {
-                    let text = if note.is_empty() { "mark" } else { note };
-                    label(plot, t, format!("\n{text}"), mark_color);
-                }
-                for line in lines {
-                    plot.line(line);
-                }
-                if !dots.is_empty() {
-                    plot.points(egui_plot::Points::new("", dots).color(color).radius(2.0));
-                }
-                plot.pointer_coordinate()
-            });
-        if let Some(pointer) = response.inner
-            && response.response.hovered()
-            && pointer.x <= end
-            && let Some(s) = self.recording.nearest(pointer.x)
-        {
-            response.response.on_hover_text_at_pointer(format!(
-                "{}\n{} at {} nm\n{} after start",
-                s.clock.format("%H:%M:%S%.1f"),
-                self.format(&s.reading),
-                s.reading.wavelength,
-                format_time(s.t),
-            ));
-        }
-    }
-
-    fn show_footer(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ComboBox::from_id_salt("window")
-                .selected_text(WINDOWS[self.window].0)
-                .show_index(ui, &mut self.window, WINDOWS.len(), |i| WINDOWS[i].0);
-            ui.label(format!(
-                "{} values in {}",
-                self.recording.samples.len(),
-                format_time(self.recording.duration())
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let any = !self.recording.samples.is_empty();
-                let ready = any && self.export.is_none();
-                if ui
-                    .add_enabled(ready, egui::Button::new("Export CSV…"))
-                    .clicked()
-                {
-                    let ctx = ui.ctx().clone();
-                    self.start_export(&ctx);
-                }
-                ui.checkbox(&mut self.decimal_comma, "Decimal comma")
-                    .on_hover_text("Write 3,05 instead of 3.05, for example for German Excel");
-                if ui.add_enabled(any, egui::Button::new("Reset")).clicked() {
-                    if self.unsaved() {
-                        self.ask = Some(Discard::Reset);
-                    } else {
-                        self.reset();
+    fn show_wavelength(&mut self, ui: &mut egui::Ui) {
+        let current = self.reading.map(|r| r.wavelength);
+        let mut choice = current;
+        ui.add_enabled_ui(current.is_some(), |ui| {
+            ComboBox::from_id_salt("wavelength")
+                .width(90.0)
+                .height(400.0)
+                .selected_text(current.map_or("–".into(), |w| format!("{w} nm")))
+                .show_ui(ui, |ui| {
+                    for &w in &self.wavelengths {
+                        ui.selectable_value(&mut choice, Some(w), format!("{w} nm"));
                     }
-                }
-            });
+                });
         });
+        if let Some(w) = choice
+            && choice != current
+        {
+            let _ = self.select_wavelength.send(w);
+        }
+    }
+
+    fn show_top(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.weak(&self.status);
+            ui.selectable_value(&mut self.page, Page::Meter, "Power meter");
+            ui.selectable_value(&mut self.page, Page::Loss, "Fiber loss");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&self.message).weak()).truncate());
+                ui.add(egui::Label::new(RichText::new(&self.status).weak()).truncate());
             });
         });
+    }
+
+    fn show_message(&self, ui: &mut egui::Ui) {
+        ui.add(egui::Label::new(RichText::new(&self.message).weak()).truncate());
     }
 
     fn show_question(&mut self, ctx: &egui::Context) {
@@ -504,7 +459,7 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("discard")).show(ctx, |ui| {
             ui.set_width(330.0);
             ui.heading("Discard the recording?");
-            ui.label("It has values that were not exported.");
+            ui.label("It has values that were not exported, and autosave does not work.");
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button("Discard").clicked() {
@@ -526,30 +481,30 @@ impl App {
             self.ask = None;
         }
     }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.show_top(ui);
+            self.show_reading(ui);
+            ui.add_space(4.0);
+            match self.page {
+                Page::Meter => self.show_meter_page(ui),
+                Page::Loss => self.show_loss_page(ui),
+            }
+        });
+        self.show_question(&ctx);
+    }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.receive();
+        self.update(ctx);
         scale_to_window(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.show_reading(ui);
-            ui.add_space(6.0);
-            self.show_controls(ui);
-            ui.add_space(6.0);
-            let footer = 2.0 * ui.spacing().interact_size.y + 3.0 * ui.spacing().item_spacing.y;
-            let size = Vec2::new(
-                ui.available_width(),
-                (ui.available_height() - footer).max(40.0),
-            );
-            ui.allocate_ui(size, |ui| self.show_plot(ui));
-            self.show_footer(ui);
-        });
-        self.show_question(&ctx);
+        self.draw(ui);
     }
 }
 
@@ -557,36 +512,58 @@ impl eframe::App for App {
 fn scale_to_window(ctx: &egui::Context) {
     let zoom = ctx.zoom_factor();
     let size = ctx.viewport_rect().size() * zoom; // independent of our own zoom
-    let wanted = (size.x / DEFAULT_SIZE.x)
-        .min(size.y / DEFAULT_SIZE.y)
-        .clamp(0.4, 8.0);
+    let wanted = (size.x / DEFAULT_SIZE.x).min(size.y / DEFAULT_SIZE.y).clamp(0.4, 8.0);
     let wanted = (wanted * 20.0).round() / 20.0; // steps, so that resizing does not flicker
     if (wanted - zoom).abs() > 0.01 {
         ctx.set_zoom_factor(wanted);
     }
 }
 
-fn format_time(seconds: f64) -> String {
-    let s = seconds.max(0.0).round() as u64;
-    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+fn file_name(kind: &str, extension: &str) -> String {
+    format!("mp60_{kind}{}.{extension}", Local::now().format("%Y-%m-%d_%H%M%S"))
 }
 
-/// Grid lines at round times.
-fn time_grid(input: GridInput) -> Vec<GridMark> {
-    let (from, to) = input.bounds;
-    let step = [
-        1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 43200,
-    ]
-    .into_iter()
-    .map(f64::from)
-    .find(|step| (to - from) / step <= 8.0)
-    .unwrap_or_else(|| ((to - from) / 8.0 / 86400.0).ceil() * 86400.0);
-    let first = (from / step).ceil() as i64;
-    let last = (to / step).floor() as i64;
-    (first..=last)
-        .map(|i| GridMark {
-            value: i as f64 * step,
-            step_size: step,
-        })
-        .collect()
+/// Ask for a file name and write the file. Blocks, so only for `start_task`.
+fn save_as(
+    name: String,
+    extension: &str,
+    write: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+) -> Outcome {
+    let dialog = rfd::FileDialog::new()
+        .add_filter(extension.to_uppercase(), &[extension])
+        .set_file_name(name);
+    let Some(path) = dialog.save_file() else { return Outcome::Cancelled };
+    match write_file(&path, write) {
+        Ok(()) => Outcome::Saved(path),
+        Err(e) => Outcome::Failed(e),
+    }
 }
+
+fn write_file(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut out = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    write(&mut out)?;
+    out.flush().map_err(|e| e.to_string())
+}
+
+/// Ask for a CSV file and read it. Blocks, so only for `start_task`.
+fn open_csv(
+    folder: Option<PathBuf>,
+    read: impl FnOnce(String, File) -> Result<Outcome, String>,
+) -> Outcome {
+    let mut dialog = rfd::FileDialog::new().add_filter("CSV", &["csv"]);
+    if let Some(folder) = folder {
+        dialog = dialog.set_directory(folder);
+    }
+    let Some(path) = dialog.pick_file() else { return Outcome::Cancelled };
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| read(name, file))
+        .unwrap_or_else(Outcome::Failed)
+}
+
+#[cfg(test)]
+mod tests;

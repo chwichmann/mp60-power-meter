@@ -87,26 +87,20 @@ pub fn decode_reading(a: &Report, b: &Report) -> Reading {
     let magnitude = f64::from(digits) / 10_000.0;
     let dbm = if a[1] == 0 { magnitude } else { -magnitude };
     let wavelength = u16::from_be_bytes([b[2], b[3]]);
-    Reading {
-        dbm,
-        wavelength,
-        tone_hz: u16::from(a[7]) * 10,
-        range: range(dbm, wavelength),
-    }
+    Reading { dbm, wavelength, tone_hz: u16::from(a[7]) * 10, range: range(dbm, wavelength) }
 }
 
 pub fn decode_wavelengths(a: &Report, b: &Report, c: &Report) -> Vec<u16> {
     let data = [&a[2..], &b[1..], &c[1..]].concat();
-    data.as_chunks()
-        .0
-        .iter()
-        .take(usize::from(a[1]))
-        .map(|w| u16::from_be_bytes(*w))
-        .collect()
+    data.as_chunks().0.iter().take(usize::from(a[1])).map(|w| u16::from_be_bytes(*w)).collect()
 }
 
 pub fn dbm_to_mw(dbm: f64) -> f64 {
     10f64.powf(dbm / 10.0)
+}
+
+pub fn mw_to_dbm(mw: f64) -> f64 {
+    10.0 * mw.log10()
 }
 
 /// Unit and factor from mW that give a readable number for this power.
@@ -128,15 +122,7 @@ mod tests {
     #[test]
     fn decodes_captured_reading() {
         let r = decode_reading(&A, &B);
-        assert_eq!(
-            r,
-            Reading {
-                dbm: -54.0626,
-                wavelength: 1550,
-                tone_hz: 0,
-                range: Range::Ok
-            }
-        );
+        assert_eq!(r, Reading { dbm: -54.0626, wavelength: 1550, tone_hz: 0, range: Range::Ok });
     }
 
     #[test]
@@ -152,19 +138,13 @@ mod tests {
             &[0x27, 0x03, 0xd4, 0x05, 0x14, 0x05, 0x1e, 0x05],
             &[0x28, 0xc8, 0x05, 0xd2, 0x06, 0x0e, 0x06, 0x59],
         );
-        assert_eq!(
-            list,
-            [780, 820, 850, 980, 1300, 1310, 1480, 1490, 1550, 1625]
-        );
+        assert_eq!(list, [780, 820, 850, 980, 1300, 1310, 1480, 1490, 1550, 1625]);
     }
 
     #[test]
     fn dangerous_commands_are_blocked() {
         for command in 0..=255u8 {
-            assert_eq!(
-                encode(command, &[]).is_some(),
-                ALLOWED_COMMANDS.contains(&command)
-            );
+            assert_eq!(encode(command, &[]).is_some(), ALLOWED_COMMANDS.contains(&command));
         }
         for command in [0x0a, 0x50, 0x51, 0x5f, 0x61, 0x83, 0x85, 0xaa] {
             assert!(encode(command, &[]).is_none());

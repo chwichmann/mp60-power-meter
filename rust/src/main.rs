@@ -20,7 +20,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "MP-60 Power Meter",
         native_options(),
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
     )
 }
 
@@ -31,10 +31,7 @@ fn install_udev_rule() -> std::io::Result<()> {
         "/etc/udev/rules.d/70-jdsu-mp60.rules",
         include_str!("../../udev/70-jdsu-mp60.rules"),
     )?;
-    for args in [
-        &["control", "--reload"][..],
-        &["trigger", "--subsystem-match=hidraw"][..],
-    ] {
+    for args in [&["control", "--reload"][..], &["trigger", "--subsystem-match=hidraw"][..]] {
         if !Command::new("udevadm").args(args).status()?.success() {
             return Err(std::io::Error::other("udevadm failed"));
         }

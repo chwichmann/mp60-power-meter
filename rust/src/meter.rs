@@ -4,7 +4,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{Local, NaiveDateTime};
 use hidapi::{HidApi, HidDevice};
 
 use crate::protocol::{self as p, Reading, Report};
@@ -15,16 +15,9 @@ const NO_REPLY: &str = "The meter does not answer.";
 const LOST: &str = "Lost connection to the meter.";
 
 pub enum Event {
-    Connected {
-        description: String,
-        wavelengths: Vec<u16>,
-    },
+    Connected { description: String, wavelengths: Vec<u16> },
     Disconnected(String),
-    Reading {
-        reading: Reading,
-        at: Instant,
-        clock: DateTime<Local>,
-    },
+    Reading { reading: Reading, at: Instant, clock: NaiveDateTime },
     Button,
 }
 
@@ -87,12 +80,8 @@ pub fn open(api: &mut HidApi) -> Result<Meter<HidDevice>, String> {
 
 impl<P: Port> Meter<P> {
     fn connect(port: P) -> Result<Self, Error> {
-        let mut m = Self {
-            port,
-            description: String::new(),
-            wavelengths: Vec::new(),
-            button_presses: 0,
-        };
+        let mut m =
+            Self { port, description: String::new(), wavelengths: Vec::new(), button_presses: 0 };
         let model = match m.ask(p::DEVICE_TYPE, &[], p::DEVICE_TYPE)?[1] {
             1 => "MP-60".to_owned(),
             other => format!("Unknown model {other}"),
@@ -103,16 +92,8 @@ impl<P: Port> Meter<P> {
         let reply = m.ask(p::CHALLENGE, &[], p::CHALLENGE)?;
         let challenge: [u8; 4] = std::array::from_fn(|i| reply[i + 1]);
         // Without this the meter ignores requests for readings.
-        if m.ask(
-            p::UNLOCK,
-            &p::unlock_response(&challenge, &serial),
-            p::UNLOCK,
-        )?[1]
-            != 1
-        {
-            return Err(Error::Other(
-                "The meter rejected the connection handshake.".into(),
-            ));
+        if m.ask(p::UNLOCK, &p::unlock_response(&challenge, &serial), p::UNLOCK)?[1] != 1 {
+            return Err(Error::Other("The meter rejected the connection handshake.".into()));
         }
         let a = m.ask(p::WAVELENGTHS_A, &[], p::WAVELENGTHS_A)?;
         let b = m.receive(p::WAVELENGTHS_B, 600)?;
@@ -166,9 +147,7 @@ impl<P: Port> Meter<P> {
     fn receive(&mut self, wanted: u8, timeout_ms: u64) -> Result<Report, Error> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            let left = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as i32;
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
             if left == 0 {
                 return Err(Error::NoReply);
             }
@@ -240,7 +219,7 @@ fn run(
             if !send(Event::Reading {
                 reading,
                 at: Instant::now(),
-                clock: Local::now(),
+                clock: Local::now().naive_local(),
             }) {
                 return Ok(());
             }
@@ -293,8 +272,7 @@ mod tests {
                 p::SERIAL => self.push(&[&[0x80], &SERIAL[..]].concat()),
                 p::CHALLENGE => self.push(&[&[0x81], &CHALLENGE[..]].concat()),
                 p::UNLOCK => {
-                    self.unlocked
-                        .set(body == p::unlock_response(&CHALLENGE, &SERIAL));
+                    self.unlocked.set(body == p::unlock_response(&CHALLENGE, &SERIAL));
                     self.push(&[0x82, self.unlocked.get().into()]);
                 }
                 p::WAVELENGTHS_A => {
@@ -354,10 +332,7 @@ mod tests {
 
     #[test]
     fn silent_meter_is_an_error() {
-        let result = connect(Fake {
-            silent: true,
-            ..Default::default()
-        });
+        let result = connect(Fake { silent: true, ..Default::default() });
         assert_eq!(result.err().unwrap(), NO_REPLY);
     }
 
@@ -378,9 +353,6 @@ mod tests {
         for _ in 0..50 {
             m.read().unwrap();
         }
-        println!(
-            "{:.1} readings per second",
-            50.0 / start.elapsed().as_secs_f64()
-        );
+        println!("{:.1} readings per second", 50.0 / start.elapsed().as_secs_f64());
     }
 }
