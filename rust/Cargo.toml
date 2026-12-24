@@ -1,0 +1,31 @@
+[package]
+name = "mp60"
+version = "0.2.0"
+edition = "2024"
+description = "Window for the JDSU/VIAVI MP-60 USB optical power meter"
+license = "MIT"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+csv = "1.4"
+egui_plot = "0.39"
+rfd = "0.18"
+
+# Windows: Direct3D, which also works in remote sessions without a graphics driver.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"
+
+[dev-dependencies]
+png = "0.18"

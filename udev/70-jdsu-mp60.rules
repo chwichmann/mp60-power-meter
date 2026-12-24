@@ -1,0 +1,2 @@
+# Let the locally logged-in user access the JDSU MP-60 without root.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03eb", ATTRS{idProduct}=="2013", TAG+="uaccess"
